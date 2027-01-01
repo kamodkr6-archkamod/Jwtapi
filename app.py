@@ -1,6 +1,7 @@
 import re
 import uuid
 import time
+import os
 from datetime import datetime
 
 import gevent.monkey
@@ -44,13 +45,19 @@ session.mount('http://', adapter)
 AES_KEY = b'4>!?DMF*4U+:T$.4'
 AES_IV  = b'tru1*eN!tIC.b}j~'
 
-# ---------- HARDCODED VERSION (Auto-update removed for Vercel stability) ----------
+# ---------- HARDCODED VERSION ----------
 LOGIN_URL = "https://loginbp.ppmainecoonghj.com"
 OB_VERSION = "OB56"
 CLIENT_VERSION = "1.135.4"
 CLIENT_VERSION_CODE = "2019121489"
 UNITY_VERSION = "2018.4.12f1"
 UNITY_USER_AGENT = f"UnityPlayer/{UNITY_VERSION} (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
+
+# Render free tier = 30s request timeout. Keep retries tight.
+MAJORLOGIN_ATTEMPTS = int(os.getenv("MAJORLOGIN_ATTEMPTS", "2"))
+MAJORLOGIN_TIMEOUT = float(os.getenv("MAJORLOGIN_TIMEOUT", "12"))
+OAUTH_TIMEOUT = float(os.getenv("OAUTH_TIMEOUT", "10"))
+RETRY_SLEEP = float(os.getenv("RETRY_SLEEP", "0.5"))
 
 _OB56_102 = bytes.fromhex(
     "4a521717585a5f0848530e170e58110d173a5d0508545c730914076a1507525b436b5a0162"
@@ -75,6 +82,7 @@ _OB56_108 = bytes.fromhex(
 
 print(f"[+] login_url={LOGIN_URL}  OB={OB_VERSION}  Client={CLIENT_VERSION}")
 
+
 # ---------- Protobuf Helpers ----------
 def encode_varint(value):
     out = []
@@ -87,6 +95,7 @@ def encode_varint(value):
             out.append(b)
             break
     return bytes(out)
+
 
 def build_payload_from_dict(fields_dict):
     payload = b''
@@ -107,6 +116,7 @@ def build_payload_from_dict(fields_dict):
         else:
             raise TypeError(f"Unsupported type for field {field_num}")
     return payload
+
 
 def decode_protobuf(data):
     pos = 0
@@ -142,6 +152,7 @@ def decode_protobuf(data):
             fields[field_number] = value
     return fields
 
+
 def build_major_login_payload(open_id, access_token):
     fields = {
         3: str(datetime.now())[:-7],
@@ -152,12 +163,9 @@ def build_major_login_payload(open_id, access_token):
         9: "Handheld",
         10: "airtel",
         11: "CarrierDataNetwork",
-        12: 1672,
-        13: 750,
-        14: "338",
+        12: 1672, 13: 750, 14: "338",
         15: "ARMv7 VFPv3 NEON | 2002 | 8",
-        16: 3702,
-        17: "Mali-G52",
+        16: 3702, 17: "Mali-G52",
         18: "OpenGL ES 3.2 v1.r38p1-01bet0-mbs2v41_0.6d20ec041e51b2f2d25dfc265586ebe8",
         19: f"Google|{uuid.uuid4()}",
         20: "103.145.112.210",
@@ -194,9 +202,11 @@ def build_major_login_payload(open_id, access_token):
     }
     return build_payload_from_dict(fields)
 
+
 def encrypt_message(plaintext: bytes) -> bytes:
     cipher = AES.new(AES_KEY, AES.MODE_CBC, AES_IV)
     return cipher.encrypt(pad(plaintext, AES.block_size))
+
 
 def strip_major_login_prefix(body: bytes) -> bytes:
     if len(body) <= 64:
@@ -204,12 +214,15 @@ def strip_major_login_prefix(body: bytes) -> bytes:
     try:
         d0 = decode_protobuf(body)
         if 8 in d0: return body
-    except Exception: pass
+    except Exception:
+        pass
     try:
         d64 = decode_protobuf(body[64:])
         if 8 in d64: return body[64:]
-    except Exception: pass
+    except Exception:
+        pass
     return body[64:]
+
 
 # ---------- OAuth ----------
 OAUTH_HEADERS = {
@@ -225,6 +238,7 @@ OAUTH_PAYLOAD_TEMPLATE = {
     "client_id": "100067"
 }
 
+
 def oauth_guest(uid: str, password: str):
     payload = OAUTH_PAYLOAD_TEMPLATE.copy()
     payload["uid"] = uid
@@ -232,7 +246,7 @@ def oauth_guest(uid: str, password: str):
     try:
         r = session.post(
             "https://100067.connect.garena.com/oauth/guest/token/grant",
-            data=payload, headers=OAUTH_HEADERS, timeout=10
+            data=payload, headers=OAUTH_HEADERS, timeout=OAUTH_TIMEOUT
         )
     except requests.RequestException as e:
         return None, f"OAuth request error: {e}"
@@ -250,7 +264,8 @@ def oauth_guest(uid: str, password: str):
         return None, f"OAuth missing fields: keys={list(j.keys())}"
     return (open_id, access_token), None
 
-# ---------- MajorLogin (Updated with Retry & OB56 Headers) ----------
+
+# ---------- MajorLogin ----------
 MAJORLOGIN_HEADERS = {
     "User-Agent": UNITY_USER_AGENT,
     "Accept": "*/*",
@@ -262,6 +277,7 @@ MAJORLOGIN_HEADERS = {
     "Content-Type": "application/x-www-form-urlencoded",
     "X-Unity-Version": UNITY_VERSION,
 }
+
 
 def major_login(open_id: str, access_token: str):
     if not access_token or not access_token.strip():
@@ -276,20 +292,22 @@ def major_login(open_id: str, access_token: str):
 
     url = LOGIN_URL.rstrip('/') + "/MajorLogin"
     last_error = ""
-    
-    # ৩ বার চেষ্টা করবে (Vercel এর সাময়িক ব্লক এড়ানোর জন্য)
-    for attempt in range(3):
+
+    for attempt in range(MAJORLOGIN_ATTEMPTS):
         try:
-            r = session.post(url, data=encrypted, headers=headers, verify=False, timeout=15)
+            r = session.post(url, data=encrypted, headers=headers, verify=False, timeout=MAJORLOGIN_TIMEOUT)
             if r.status_code == 200:
                 body = strip_major_login_prefix(r.content)
                 decoded = decode_protobuf(body)
-                
+
                 token = decoded.get(8)
-                if isinstance(token, bytes): token = token.decode('utf-8', errors='replace')
+                if isinstance(token, bytes):
+                    token = token.decode('utf-8', errors='replace')
                 client_url = decoded.get(10)
-                if isinstance(client_url, bytes): client_url = client_url.decode('utf-8', errors='replace')
-                if client_url and not client_url.startswith(('http://', 'https://')): client_url = 'https://' + client_url
+                if isinstance(client_url, bytes):
+                    client_url = client_url.decode('utf-8', errors='replace')
+                if client_url and not client_url.startswith(('http://', 'https://')):
+                    client_url = 'https://' + client_url
 
                 if token and client_url:
                     return {"jwt": token, "client_url": client_url}, None
@@ -301,9 +319,11 @@ def major_login(open_id: str, access_token: str):
             last_error = f"Request error: {e}"
 
         print(f"[!] MajorLogin Attempt {attempt+1} failed: {last_error}")
-        time.sleep(1)
+        if attempt < MAJORLOGIN_ATTEMPTS - 1:
+            time.sleep(RETRY_SLEEP)
 
-    return None, f"MajorLogin failed after 3 attempts: {last_error}"
+    return None, f"MajorLogin failed after {MAJORLOGIN_ATTEMPTS} attempts: {last_error}"
+
 
 # ---------- JWT & Response ----------
 def decode_jwt(token: str) -> dict:
@@ -324,11 +344,14 @@ def decode_jwt(token: str) -> dict:
         pass
     return {}
 
+
 def _build_response(open_id, access_token, jwt_token):
     decoded = decode_jwt(jwt_token)
     platform_raw = decoded.get("external_type")
-    try: platform = int(platform_raw) if platform_raw is not None else None
-    except (TypeError, ValueError): platform = platform_raw
+    try:
+        platform = int(platform_raw) if platform_raw is not None else None
+    except (TypeError, ValueError):
+        platform = platform_raw
 
     return {
         "account_id": decoded.get("account_id"),
@@ -341,13 +364,17 @@ def _build_response(open_id, access_token, jwt_token):
         "token": jwt_token,
     }
 
+
 def full_login(uid: str, password: str):
     creds, err = oauth_guest(uid, password)
-    if err: return None, err
+    if err:
+        return None, err
     open_id, access_token = creds
     ml, err = major_login(open_id, access_token)
-    if err: return None, err
+    if err:
+        return None, err
     return _build_response(open_id, access_token, ml["jwt"]), None
+
 
 # ---------- Routes ----------
 @app.route('/token', methods=['GET'])
@@ -358,27 +385,43 @@ def route_login():
     if not uid or not password:
         return _jsonify({"status": "failed", "message": "Missing uid or password"}, 400)
     result, err = full_login(uid, password)
-    if err: return _jsonify({"status": "failed", "message": err}, 400)
+    if err:
+        return _jsonify({"status": "failed", "message": err}, 400)
     return _jsonify(result)
+
 
 @app.route('/access-jwt', methods=['GET'])
 def route_access_jwt():
     access_token = request.args.get('access_token')
     open_id = request.args.get('open_id')
-    if not access_token: return _jsonify({"status": "failed", "message": "Missing access_token"}, 400)
-    if not open_id: return _jsonify({"status": "failed", "message": "Missing open_id"}, 400)
+    if not access_token:
+        return _jsonify({"status": "failed", "message": "Missing access_token"}, 400)
+    if not open_id:
+        return _jsonify({"status": "failed", "message": "Missing open_id"}, 400)
     ml, err = major_login(open_id, access_token)
-    if err: return _jsonify({"status": "failed", "message": err}, 400)
+    if err:
+        return _jsonify({"status": "failed", "message": err}, 400)
     return _jsonify(_build_response(open_id, access_token, ml["jwt"]))
+
 
 @app.route('/version', methods=['GET'])
 def route_version():
     return _jsonify({"login_url": LOGIN_URL, "ob_version": OB_VERSION, "client_version": CLIENT_VERSION})
 
+
 @app.route('/', methods=['GET'])
 @app.route('/health', methods=['GET'])
 def route_health():
-    return _jsonify({"status": "ok", "login_url": LOGIN_URL, "ob_version": OB_VERSION, "client_version": CLIENT_VERSION, "jwt_decode": HAS_JWT})
+    return _jsonify({
+        "status": "ok",
+        "login_url": LOGIN_URL,
+        "ob_version": OB_VERSION,
+        "client_version": CLIENT_VERSION,
+        "jwt_decode": HAS_JWT,
+    })
+
 
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=1080, debug=False)
+    port = int(os.environ.get('PORT', 1080))
+    print(f"[*] Starting server on port {port}")
+    app.run(host='0.0.0.0', port=port, debug=False)
