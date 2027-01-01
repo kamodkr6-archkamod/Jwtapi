@@ -1,11 +1,7 @@
-import re
+import os
 import uuid
 import time
-import os
 from datetime import datetime
-
-import gevent.monkey
-gevent.monkey.patch_all()
 
 from flask import Flask, request, Response
 from Crypto.Cipher import AES
@@ -33,7 +29,7 @@ except ImportError:
 
 app = Flask(__name__)
 
-# ---------- HTTP Session (No Proxy) ----------
+# ---------- HTTP Session ----------
 session = requests.Session()
 adapter = requests.adapters.HTTPAdapter(
     pool_connections=100, pool_maxsize=100, max_retries=0, pool_block=False
@@ -45,7 +41,7 @@ session.mount('http://', adapter)
 AES_KEY = b'4>!?DMF*4U+:T$.4'
 AES_IV  = b'tru1*eN!tIC.b}j~'
 
-# ---------- HARDCODED VERSION ----------
+# ---------- Config ----------
 LOGIN_URL = "https://loginbp.ppmainecoonghj.com"
 OB_VERSION = "OB56"
 CLIENT_VERSION = "1.135.4"
@@ -53,7 +49,6 @@ CLIENT_VERSION_CODE = "2019121489"
 UNITY_VERSION = "2018.4.12f1"
 UNITY_USER_AGENT = f"UnityPlayer/{UNITY_VERSION} (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
 
-# Render free tier = 30s request timeout. Keep retries tight.
 MAJORLOGIN_ATTEMPTS = int(os.getenv("MAJORLOGIN_ATTEMPTS", "2"))
 MAJORLOGIN_TIMEOUT = float(os.getenv("MAJORLOGIN_TIMEOUT", "12"))
 OAUTH_TIMEOUT = float(os.getenv("OAUTH_TIMEOUT", "10"))
@@ -79,8 +74,6 @@ _OB56_108 = bytes.fromhex(
     "5671aefae8e902c041dea04bdbf71523a85bbbb3798e162133017d4751665cd1f6f3959dd5d48d7873541b8c0ade5731"
     "e94b8177f6b089"
 )
-
-print(f"[+] login_url={LOGIN_URL}  OB={OB_VERSION}  Client={CLIENT_VERSION}")
 
 
 # ---------- Protobuf Helpers ----------
@@ -424,4 +417,4 @@ def route_health():
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 1080))
     print(f"[*] Starting server on port {port}")
-    app.run(host='0.0.0.0', port=port, debug=False)
+    app.run(host='0.0.0.0', port=port, debug=False, threaded=True)
